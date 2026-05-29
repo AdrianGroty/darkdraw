@@ -3,11 +3,12 @@ from collections import defaultdict
 import itertools
 import functools
 from random import choice
+import threading
 import time
 import unicodedata
 from copy import copy, deepcopy
 from visidata import *
-from visidata import dispwidth, CharBox, boundingBox, asyncthread
+from visidata import dispwidth, CharBox, boundingBox, asyncthread, UNLOADED
 
 
 vd.allPrefixes += list('01')
@@ -25,6 +26,17 @@ vd.ddw_charset_index = 0
 vd.clipboard_index = 0
 vd.clipboard_pages = [list() for i in range(11)]
 
+# smartsave-instrument: out-of-process log so trace survives a UI hang.
+# Line-buffered append, flushed each line; tail -f /tmp/darkdraw-autosave.log in another terminal.
+_AUTOSAVE_LOG_PATH = '/tmp/darkdraw-autosave.log'
+_autosave_log_fp = open(_AUTOSAVE_LOG_PATH, 'a', buffering=1)
+def _autosave_log(fmt, *args):
+    try:
+        msg = fmt % args if args else fmt
+        _autosave_log_fp.write('%.6f tid=%s %s\n' % (time.time(), threading.get_ident(), msg))
+    except Exception:
+        pass
+
 
 @VisiData.api
 def open_ddw(vd, p):
@@ -36,12 +48,15 @@ vd.new_ddw = vd.open_ddw
 @VisiData.api
 def save_ddw(vd, p, *vsheets):
     # like save_jsonl but never emit explicit nulls; .ddw columns are fixed in DrawingSheet
+    _autosave_log('save_ddw-start path=%s nsheets=%d', p, len(vsheets))
+    _t0 = time.time()
     with p.open(mode='w', encoding=vsheets[0].options.save_encoding) as fp:
         if len(vsheets) > 1:
             vd.warning('ddw cannot save multiple sheets; concatenating all rows')
         for vs in vsheets:
             for row in vs.iterrows('saving'):
                 fp.write(vd.encode_json(row, vs.visibleCols) + '\n')
+    _autosave_log('save_ddw-end path=%s dt=%.3f', p, time.time()-_t0)
 
 @VisiData.lazy_property
 def words(vd):
@@ -94,6 +109,14 @@ class DrawingSheet(JsonSheet):
     colorizers = [
         CellColorizer(3, None, lambda s,c,r,v: r and c and c.name == 'text' and r.color)
     ]
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.autosaved = True
+
+    def setModified(self):
+        super().setModified()
+        self.autosaved = False
+
     def newRow(self):
         return AttrDict(x=None, y=None, text='', color='', tags='', group='')
 
@@ -308,10 +331,20 @@ class Drawing(TextCanvas):
             now = time.time()
             autosave_interval_s = self.options.autosave_interval_s
             if autosave_interval_s and now-self.last_autosave > autosave_interval_s:
-                p = Path(options.autosave_path)
-                if not p.exists():
-                    os.makedirs(p)
-                vd.saveSheets(p/time.strftime(self.name+'-%Y%m%dT%H%M%S.ddw', time.localtime(now)), self, confirm_overwrite=False)
+                if not self.source.autosaved:
+                    p = Path(options.autosave_path)
+                    if not p.exists():
+                        os.makedirs(p)
+                    _autosave_log('enter name=%s others=%d unloaded=%s threads=%s',
+                                  self.name,
+                                  len([t for t in vd.unfinishedThreads if t is not threading.current_thread()]),
+                                  self.source.rows is UNLOADED,
+                                  [getattr(t, 'name', '?') for t in vd.unfinishedThreads
+                                   if t is not threading.current_thread()][:8])
+                    _t0 = time.time()
+                    vd.saveSheets(p/time.strftime(self.name+'-%Y%m%dT%H%M%S.ddw', time.localtime(now)), self, confirm_overwrite=False)
+                    _autosave_log('saveSheets-returned name=%s dt=%.3f', self.name, time.time()-_t0)
+                    self.source.autosaved = True
                 self.last_autosave = now
         except Exception as e:
             vd.exceptionCaught(e)
@@ -441,6 +474,7 @@ class Drawing(TextCanvas):
     def reload(self):
         self.source.ensureLoaded()
         vd.sync()
+        self.source.autosaved = True
         if self._scr:
             self.draw(self._scr)
 
@@ -822,7 +856,7 @@ Drawing.init('disabled_tags', set)  # set of groupnames which should not be draw
 
 Drawing.init('mark', lambda: (0,0))
 Drawing.init('paste_mode', lambda: 'all')
-Drawing.init('last_autosave', int)
+Drawing.init('last_autosave', time.time)
 
 # (xoffset, yoffset) is absolute coordinate of upper left of viewport (0, 0)
 Drawing.init('yoffset', int)
